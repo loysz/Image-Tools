@@ -1,0 +1,236 @@
+name: CI & Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag name (e.g. v1.0.0) to create/update a GitHub Release"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test-linux:
+    name: Test on Linux (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements*.txt
+
+      - name: Install system dependencies (Tkinter, Xvfb, FFmpeg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Run pytest under Xvfb
+        run: xvfb-run -a pytest -v
+
+  build-and-test-windows:
+    name: Build Windows EXEs & Verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements*.txt
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Build Windows executables with PyInstaller
+        run: python build_exe.py
+
+      - name: Ensure FFmpeg is available for tests
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            pip install imageio-ffmpeg
+          }
+
+      - name: Run pytest suite on Windows
+        run: pytest -v
+
+      - name: Generate verification fixtures and test frozen EXEs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workDir = Join-Path $env:RUNNER_TEMP "exe-verify"
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+          $thumbDir = Join-Path $workDir "thumbs"
+          New-Item -ItemType Directory -Force -Path $thumbDir | Out-Null
+
+          $vid4k = Join-Path $workDir "alpha.mp4"
+          $vid1080 = Join-Path $workDir "beta.mp4"
+          $out4k = Join-Path $workDir "4k_selftest.json"
+          $outThumb = Join-Path $workDir "thumb_selftest.json"
+
+          @"
+          import shutil, subprocess
+          from pathlib import Path
+          from PIL import Image
+
+          ffmpeg_exe = shutil.which('ffmpeg')
+          if not ffmpeg_exe:
+              import imageio_ffmpeg
+              ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+
+          for path, w, h in [(r'$vid4k', 3840, 2160), (r'$vid1080', 1920, 1080)]:
+              subprocess.run([
+                  ffmpeg_exe, '-y', '-f', 'lavfi', '-i', f'color=c=black:s={w}x{h}:d=0.1',
+                  '-frames:v', '1', '-c:v', 'mpeg4', path
+              ], check=True)
+
+          thumb_dir = Path(r'$thumbDir')
+          Image.new('RGB', (400, 300), (20, 140, 220)).save(thumb_dir / 'photo_thumb.png')
+          (thumb_dir / 'Thumbs.db').write_bytes(b'db')
+          (thumb_dir / 'keep.jpg').write_bytes(b'keep')
+          "@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $p1 = Start-Process -FilePath "$PWD\dist\4K-Video-Search.exe" `
+            -ArgumentList @("--self-test", "--sample-4k", "`"$vid4k`"", "--sample-non4k", "`"$vid1080`"", "--out", "`"$out4k`"") `
+            -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) {
+            if (Test-Path $out4k) { Get-Content $out4k }
+            throw "4K-Video-Search.exe self-test failed with exit code $($p1.ExitCode)"
+          }
+
+          $p2 = Start-Process -FilePath "$PWD\dist\Thumbnail-Cleaner.exe" `
+            -ArgumentList @("--self-test", "--sample-dir", "`"$thumbDir`"", "--out", "`"$outThumb`"") `
+            -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) {
+            if (Test-Path $outThumb) { Get-Content $outThumb }
+            throw "Thumbnail-Cleaner.exe self-test failed with exit code $($p2.ExitCode)"
+          }
+
+          @"
+          import json
+          with open(r'$out4k', 'r', encoding='utf-8') as f:
+              d4k = json.load(f)
+          print('4K EXE report:', json.dumps(d4k, indent=2))
+          assert d4k['frozen'] is True
+          assert d4k['passed'] is True
+          assert d4k['mediainfo_ok'] is True
+          assert d4k['send2trash_ok'] is True
+          assert d4k['checks']['sample_4k']['dims'] == [3840, 2160]
+          assert d4k['checks']['sample_4k']['backend'] == 'MediaInfo'
+          assert d4k['checks']['sample_4k']['is_4k'] is True
+          assert d4k['checks']['sample_non4k']['not_4k'] is True
+
+          with open(r'$outThumb', 'r', encoding='utf-8') as f:
+              dt = json.load(f)
+          print('Thumbnail EXE report:', json.dumps(dt, indent=2))
+          assert dt['frozen'] is True
+          assert dt['passed'] is True
+          assert dt['pillow_ok'] is True
+          assert dt['send2trash_ok'] is True
+          assert dt['checks']['sample_dir']['matches_found'] == 2
+          assert dt['checks']['sample_dir']['preview_tested'] is True
+          assert dt['checks']['sample_dir']['handle_released'] is True
+          "@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Show built artifacts and checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload Windows executable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-executables
+          path: |
+            dist/4K-Video-Search.exe
+            dist/Thumbnail-Cleaner.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test-linux, build-and-test-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows executables
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-executables
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          ls -lh release-assets/
+
+          cat > release_notes.md <<'EOF'
+          ## Image-Tools Windows Executables
+
+          Standalone Windows executables built directly from source—no Python or FFmpeg installation required.
+
+          ### Included Assets
+          - **`4K-Video-Search.exe`** — Fast multi-threaded 4K+ video scanner with built-in MediaInfo probing, cropped 4K support, PotPlayer auto-detection / System Default player fallback, sorting, filtering, CSV export, and Recycle Bin support.
+          - **`Thumbnail-Cleaner.exe`** — Non-blocking thumbnail & cache cleaner with EXIF-aware preview, safe Recycle Bin deletion by default, sorting, filtering, and `.thumbnails` directory detection.
+          - **`SHA256SUMS.txt`** — SHA-256 verification checksums for both executables.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/4K-Video-Search.exe \
+              release-assets/Thumbnail-Cleaner.exe \
+              release-assets/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/4K-Video-Search.exe \
+              release-assets/Thumbnail-Cleaner.exe \
+              release-assets/SHA256SUMS.txt \
+              --title "Image-Tools $TAG" \
+              --notes-file release_notes.md \
+              --verify-tag || gh release create "$TAG" \
+              release-assets/4K-Video-Search.exe \
+              release-assets/Thumbnail-Cleaner.exe \
+              release-assets/SHA256SUMS.txt \
+              --title "Image-Tools $TAG" \
+              --notes-file release_notes.md
+          fi
